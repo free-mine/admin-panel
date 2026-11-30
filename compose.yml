@@ -5,6 +5,7 @@ services:
     image: ghcr.io/free-mine/admin-server
     environment:
       PRIVATE_KEY: ${PRIVATE_KEY}
+      REQUEST_DOMAIN: ${REQUEST_DOMAIN}
     restart: unless-stopped
     init: true
     volumes:
