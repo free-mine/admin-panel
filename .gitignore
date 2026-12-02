@@ -6,4 +6,5 @@ dist/
 .tmp/
 playwright-report/
 test-results/
+operations/
 *.log

@@ -46,7 +46,12 @@ export interface Preview {
 }
 export interface Operation {
   id: string
-  status: 'running' | 'succeeded' | 'failed'
+  status: 'running' | 'pending' | 'succeeded' | 'failed'
   message: string
   gasSpent: string
+  transactions: string[]
+  actionHash?: string
+  startedAt?: string
+  updatedAt?: string
+  phase?: 'checking' | 'approving' | 'submitting' | 'confirming' | 'complete'
 }

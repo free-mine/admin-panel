@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 import type { Page } from '@playwright/test'
-import type { Action, FundState } from '../src/types'
+import type { Action, FundState, Operation } from '../src/types'
 
 const snapshot: FundState = {
   updatedAt: '2026-11-30T09:00:00Z',
@@ -60,6 +60,7 @@ async function setup(page: Page, state = snapshot, failed = false) {
         status: 'running',
         message: 'Выполняется',
         gasSpent: '0',
+        transactions: [],
       }
     } else if (path === '/api/operations/operation-1')
       body = {
@@ -69,6 +70,7 @@ async function setup(page: Page, state = snapshot, failed = false) {
           ? 'Цена изменилась. Средства остались в фонде.'
           : 'Средства размещены.',
         gasSpent: '0.00123456',
+        transactions: ['0xconfirmed'],
       }
     else throw new Error(`Unexpected API route ${path}`)
     await route.fulfill({ json: body })
@@ -101,10 +103,11 @@ test('read-only mode retains calculations but disables the only execution confir
   expect(backend.executions()).toBe(0)
 })
 
-test('one confirmation executes and displays actual gas with no approval prompts', async ({
+test('one confirmation supplies USDT and displays actual gas with no approval prompts', async ({
   page,
 }) => {
   const backend = await setup(page)
+  await page.getByLabel('Актив', { exact: true }).selectOption('USDT')
   await page
     .getByRole('textbox', { name: 'Количество', exact: true })
     .fill('2,125')
@@ -118,7 +121,7 @@ test('one confirmation executes and displays actual gas with no approval prompts
   expect(backend.executions()).toBe(1)
   expect(backend.actions[0]).toEqual({
     kind: 'aave-supply',
-    asset: 'WAVAX',
+    asset: 'USDT',
     amount: '2.125',
   })
 })
@@ -246,4 +249,176 @@ test('resumes a server operation after reload even with empty local storage', as
   await expect(
     page.getByText('Операция выполнена', { exact: true }),
   ).toBeVisible()
+})
+
+const running: Operation = {
+  id: 'operation-1',
+  status: 'running',
+  message: 'Проверяем условия операции.',
+  gasSpent: '0',
+  transactions: [],
+  phase: 'checking',
+}
+
+async function submitUsdt(page: Page) {
+  await page.getByLabel('Актив', { exact: true }).selectOption('USDT')
+  await page.getByRole('button', { name: 'Всё', exact: true }).click()
+  await page.getByRole('button', { name: 'Рассчитать операцию' }).click()
+  await page.getByRole('button', { name: 'Подтвердить и выполнить' }).click()
+}
+
+test('unchanged running pauses requests and keeps the operation locked until a manual check succeeds', async ({ page }) => {
+  await page.clock.install()
+  const backend = await setup(page)
+  let reads = 0
+  let result = running
+  await page.route('**/api/operations/operation-1', async (route) => {
+    reads++
+    await route.fulfill({ json: result })
+  })
+  await submitUsdt(page)
+  await expect.poll(() => reads).toBe(1)
+  await page.clock.runFor(121_000)
+  const check = page.getByRole('button', { name: 'Проверить результат', exact: true })
+  await expect(check).toBeEnabled()
+  const pausedReads = reads
+  expect(pausedReads).toBeLessThanOrEqual(12)
+  await page.clock.runFor(600_000)
+  expect(reads).toBe(pausedReads)
+  await expect(page.getByRole('button', { name: 'Рассчитать операцию' })).toBeDisabled()
+  await expect(page.getByRole('button', { name: 'Обновить', exact: false })).toBeEnabled()
+  expect(await page.evaluate(() => localStorage.getItem('free-mine-active-operation'))).toBe('operation-1')
+  result = { ...running, status: 'succeeded', message: 'Средства размещены.', gasSpent: '0.001' }
+  await check.click()
+  await expect(page.getByText('Операция выполнена', { exact: true })).toBeVisible()
+  expect(reads).toBe(pausedReads + 1)
+  expect(backend.executions()).toBe(1)
+  expect(backend.actions[0]).toEqual({ kind: 'aave-supply', asset: 'USDT', amount: 'all' })
+  expect(await page.evaluate(() => localStorage.getItem('free-mine-active-operation'))).toBeNull()
+})
+
+test('pending stops immediately and each manual check sends only one status request', async ({ page }) => {
+  await page.clock.install()
+  const backend = await setup(page)
+  let reads = 0
+  await page.route('**/api/operations/operation-1', async (route) => {
+    reads++
+    await route.fulfill({ json: { ...running, status: 'pending', message: 'Ожидаем подтверждение операции.' } })
+  })
+  await submitUsdt(page)
+  const check = page.getByRole('button', { name: 'Проверить результат', exact: true })
+  await expect(check).toBeEnabled()
+  await expect(page.getByText('Операция не завершена', { exact: true })).toHaveCount(0)
+  await page.clock.runFor(600_000)
+  expect(reads).toBe(1)
+  await check.click()
+  await expect(check).toBeEnabled()
+  await page.clock.runFor(600_000)
+  expect(reads).toBe(2)
+  expect(backend.executions()).toBe(1)
+  await expect(page.getByRole('button', { name: 'Рассчитать операцию' })).toBeDisabled()
+})
+
+test('a final result is not reactivated by a stale state response', async ({ page }) => {
+  await page.clock.install()
+  await setup(page)
+  let reads = 0
+  await page.route('**/api/operations/operation-1', async (route) => {
+    reads++
+    await route.fulfill({ json: { ...running, status: 'succeeded' } })
+  })
+  await page.route('**/api/state', (route) => route.fulfill({ json: {
+    ...snapshot, busy: true, activeOperationId: 'operation-1',
+  } }))
+  await submitUsdt(page)
+  await expect(page.getByText('Операция выполнена', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Рассчитать операцию' })).toBeEnabled()
+  await page.clock.runFor(180_000)
+  expect(reads).toBe(1)
+  expect(await page.evaluate(() => localStorage.getItem('free-mine-active-operation'))).toBeNull()
+})
+
+test('reload during connection loss preserves the operation and bounds retries', async ({ page }) => {
+  await page.clock.install()
+  const backend = await setup(page)
+  let reads = 0
+  let offline = false
+  await page.route('**/api/operations/operation-1', async (route) => {
+    reads++
+    if (offline) await route.abort('connectionfailed')
+    else await route.fulfill({ json: running })
+  })
+  await submitUsdt(page)
+  await expect.poll(() => reads).toBe(1)
+  offline = true
+  await page.reload()
+  await expect.poll(() => reads).toBeGreaterThanOrEqual(2)
+  await page.clock.runFor(121_000)
+  await expect(page.getByRole('button', { name: 'Проверить результат', exact: true })).toBeEnabled()
+  const pausedReads = reads
+  await page.clock.runFor(600_000)
+  expect(reads).toBe(pausedReads)
+  expect(backend.executions()).toBe(1)
+  await expect(page.getByRole('button', { name: 'Рассчитать операцию' })).toBeDisabled()
+  expect(await page.evaluate(() => localStorage.getItem('free-mine-active-operation'))).toBe('operation-1')
+})
+
+test('a missing result does not unlock an operation with an unknown outcome', async ({ page }) => {
+  const backend = await setup(page)
+  await page.route('**/api/operations/operation-1', (route) => route.fulfill({ status: 404, json: { message: 'Missing' } }))
+  await submitUsdt(page)
+  await expect(page.getByText('Её исход пока неизвестен.', { exact: false })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Проверить результат', exact: true })).toBeEnabled()
+  await expect(page.getByRole('button', { name: 'Рассчитать операцию' })).toBeDisabled()
+  expect(backend.executions()).toBe(1)
+  expect(await page.evaluate(() => localStorage.getItem('free-mine-active-operation'))).toBe('operation-1')
+})
+
+for (const failure of ['connection loss', 'incomplete JSON'] as const) {
+test(`execute response ${failure} recovers the known operation without submitting again`, async ({ page }) => {
+  await setup(page)
+  let executions = 0
+  let reads = 0
+  await page.route('**/api/execute', async (route) => {
+    executions++
+    if (failure === 'connection loss') await route.abort('connectionfailed')
+    else await route.fulfill({ status: 200, contentType: 'application/json', body: '{"id":' })
+  })
+  await page.route('**/api/operations/plan-1', async (route) => {
+    reads++
+    await route.fulfill({ json: {
+      ...running, id: 'plan-1', status: 'succeeded', message: 'Средства размещены.',
+    } })
+  })
+  await submitUsdt(page)
+  await expect(page.getByText('Операция выполнена', { exact: true })).toBeVisible()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  expect(executions).toBe(1)
+  expect(reads).toBe(1)
+  expect(await page.evaluate(() => localStorage.getItem('free-mine-active-operation'))).toBeNull()
+})
+}
+
+test('a pending execution response waits for an explicit result check', async ({ page }) => {
+  await page.clock.install()
+  await setup(page)
+  let executions = 0
+  let reads = 0
+  await page.route('**/api/execute', async (route) => {
+    executions++
+    await route.fulfill({ json: { ...running, status: 'pending' } })
+  })
+  await page.route('**/api/operations/operation-1', async (route) => {
+    reads++
+    await route.fulfill({ json: { ...running, status: 'pending' } })
+  })
+  await submitUsdt(page)
+  const check = page.getByRole('button', { name: 'Проверить результат', exact: true })
+  await expect(check).toBeEnabled()
+  await page.clock.runFor(180_000)
+  expect(reads).toBe(0)
+  await check.click()
+  await expect(check).toBeEnabled()
+  expect(reads).toBe(1)
+  expect(executions).toBe(1)
 })

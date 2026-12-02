@@ -4,6 +4,7 @@ export class ApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly outcomeUnknown = false,
   ) {
     super(message)
   }
@@ -15,13 +16,16 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   try {
     response = await fetch(`/api${path}`, {
       ...options,
-      signal: AbortSignal.timeout(35_000),
+      signal: options.signal
+        ? AbortSignal.any([options.signal, AbortSignal.timeout(35_000)])
+        : AbortSignal.timeout(35_000),
       credentials: 'same-origin',
     })
   } catch {
     throw new ApiError(
       'Не удалось связаться с сервером. Попробуйте ещё раз.',
       0,
+      path === '/execute',
     )
   }
   const data: unknown = await response.json().catch(() => null)
@@ -33,7 +37,21 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
       typeof data.message === 'string'
         ? data.message
         : 'Не удалось выполнить запрос. Попробуйте ещё раз.'
-    throw new ApiError(message, response.status)
+    throw new ApiError(message, response.status, path === '/execute' && response.status >= 500)
+  }
+  if (
+    !data || typeof data !== 'object' || Array.isArray(data) ||
+    (path === '/execute' && (
+      !('id' in data) || typeof data.id !== 'string' || !data.id ||
+      !('status' in data) || typeof data.status !== 'string' ||
+      !['running', 'pending', 'succeeded', 'failed'].includes(data.status)
+    ))
+  ) {
+    throw new ApiError(
+      'Сервер вернул неполный ответ. Проверьте результат операции.',
+      response.status,
+      path === '/execute',
+    )
   }
   return data as T
 }
@@ -63,6 +81,6 @@ export const api = {
   state: () => request<FundState>('/state'),
   preview: (action: Action) => post<Preview>('/preview', action),
   execute: (previewId: string) => post<Operation>('/execute', { previewId }),
-  operation: (id: string) =>
-    request<Operation>(`/operations/${encodeURIComponent(id)}`),
+  operation: (id: string, signal?: AbortSignal) =>
+    request<Operation>(`/operations/${encodeURIComponent(id)}`, { signal }),
 }

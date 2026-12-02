@@ -2,6 +2,7 @@ import { defineConfig } from '@playwright/test'
 
 export default defineConfig({
   testDir: './tests',
+  testIgnore: '**/fork/**',
   fullyParallel: true,
   reporter: 'list',
   outputDir: '.tmp/test-results',

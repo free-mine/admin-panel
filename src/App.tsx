@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { api, ApiError } from './api'
+import { isFinished, pendingMessage, watchOperation } from './operation-watch'
 import { formatAmount, isPositive, normalizeDecimal, timeLabel } from './format'
 import type {
   Action,
@@ -216,12 +217,15 @@ function Confirmation({
 
 function Result({
   operation,
+  paused,
   onDismiss,
 }: {
   operation: Operation
+  paused: boolean
   onDismiss: () => void
 }) {
-  const running = operation.status === 'running'
+  const finished = isFinished(operation)
+  const running = !finished && !paused
   return (
     <section
       className={`result result-${operation.status}`}
@@ -235,9 +239,11 @@ function Result({
         <strong>
           {running
             ? 'Выполняем операцию'
-            : operation.status === 'succeeded'
-              ? 'Операция выполнена'
-              : 'Операция не завершена'}
+            : !finished
+              ? 'Ожидаем результат операции'
+              : operation.status === 'succeeded'
+                ? 'Операция выполнена'
+                : 'Операция не завершена'}
         </strong>
         <p>
           {operation.message ||
@@ -245,14 +251,14 @@ function Result({
               ? 'Разрешения и все необходимые действия выполняются автоматически.'
               : '')}
         </p>
-        {!running && (
+        {finished && (
           <p>
             Потрачено на комиссию:{' '}
             <b>{formatAmount(operation.gasSpent, 'AVAX')} AVAX</b>
           </p>
         )}
       </div>
-      {!running && (
+      {finished && (
         <button
           type="button"
           className="icon-button"
@@ -291,6 +297,22 @@ export default function App() {
   const submitLock = useRef(false)
   const [operation, setOperation] = useState<Operation | null>(null)
   const [activeId, setActiveId] = useState<string | null>(rememberedOperation)
+  const activeIdRef = useRef(activeId)
+  const completedIds = useRef(new Set<string>())
+  const [watchMode, setWatchMode] = useState<'automatic' | 'paused' | 'manual'>(
+    'automatic',
+  )
+  const [pauseReason, setPauseReason] = useState('')
+  const [checking, setChecking] = useState(false)
+
+  const activateOperation = useCallback((id: string, pending = false) => {
+    if (activeIdRef.current === id || completedIds.current.has(id)) return
+    activeIdRef.current = id
+    setActiveId(id)
+    rememberOperation(id)
+    setWatchMode(pending ? 'paused' : 'automatic')
+    setPauseReason(pending ? pendingMessage : '')
+  }, [])
 
   const refresh = useCallback(async () => {
     if (refreshInFlight.current) return
@@ -298,11 +320,12 @@ export default function App() {
     setRefreshing(true)
     try {
       const next = await api.state()
-      setState(next)
+      const completed =
+        !!next.activeOperationId && completedIds.current.has(next.activeOperationId)
+      setState(completed ? { ...next, activeOperationId: null, busy: false } : next)
       setLoadError('')
-      if (next.activeOperationId) {
-        setActiveId(next.activeOperationId)
-        rememberOperation(next.activeOperationId)
+      if (next.activeOperationId && !completed) {
+        activateOperation(next.activeOperationId)
       }
     } catch (error) {
       setLoadError(
@@ -312,55 +335,40 @@ export default function App() {
       refreshInFlight.current = false
       setRefreshing(false)
     }
-  }, [])
+  }, [activateOperation])
 
   useEffect(() => {
     void refresh()
     const timer = window.setInterval(() => {
-      if (!document.hidden) void refresh()
+      if (!document.hidden && !activeIdRef.current) void refresh()
     }, 60_000)
     return () => window.clearInterval(timer)
   }, [refresh])
 
   useEffect(() => {
-    if (!activeId) return
-    let disposed = false
-    let timer: number
-    async function poll() {
-      try {
-        const next = await api.operation(activeId!)
-        if (disposed) return
+    if (!activeId || watchMode === 'paused') return
+    return watchOperation({
+      read: (signal) => api.operation(activeId, signal),
+      automatic: watchMode === 'automatic',
+      onChecking: setChecking,
+      onOperation: (next) => {
         setOperation(next)
         setError('')
-        if (next.status !== 'running') {
+        if (isFinished(next)) {
+          completedIds.current.add(next.id)
+          activeIdRef.current = null
           setActiveId(null)
           rememberOperation(null)
+          setPauseReason('')
           void refresh()
-          return
         }
-      } catch (error) {
-        if (disposed) return
-        if (error instanceof ApiError && error.status === 404) {
-          setError(
-            'Сервер больше не хранит результат этой операции. Обновите данные фонда перед следующим действием.',
-          )
-          setActiveId(null)
-          rememberOperation(null)
-          void refresh()
-          return
-        }
-        setError(
-          'Ожидаем связь с сервером, чтобы узнать результат операции. Не запускайте её повторно.',
-        )
-      }
-      if (!disposed) timer = window.setTimeout(poll, 2_000)
-    }
-    void poll()
-    return () => {
-      disposed = true
-      window.clearTimeout(timer)
-    }
-  }, [activeId, refresh])
+      },
+      onPause: (message) => {
+        setPauseReason(message)
+        setWatchMode('paused')
+      },
+    })
+  }, [activeId, watchMode, refresh])
 
   const locked = calculating || submitting || !!activeId || !!state?.busy
   const selected = state?.assets.find((item) => item.symbol === asset)
@@ -430,17 +438,26 @@ export default function App() {
       const next = await api.execute(preview.id)
       setOperation(next)
       setPreview(null)
-      if (next.status === 'running') {
-        setActiveId(next.id)
-        rememberOperation(next.id)
-      } else void refresh()
+      if (!isFinished(next)) {
+        activateOperation(next.id, next.status === 'pending')
+      } else {
+        completedIds.current.add(next.id)
+        void refresh()
+      }
     } catch (error) {
+      if (error instanceof ApiError && error.outcomeUnknown) {
+        // The server uses the preview ID as the operation ID. Recover by reading
+        // its result if the execution response was lost; never submit it again.
+        setPreview(null)
+        setOperation(null)
+        activateOperation(preview.id)
+        return
+      }
       setError(
         error instanceof Error
           ? error.message
           : 'Не удалось выполнить операцию.',
       )
-      // Keep the preview: retrying this same id is idempotent on the server.
     } finally {
       submitLock.current = false
       setSubmitting(false)
@@ -503,7 +520,7 @@ export default function App() {
               type="button"
               className="secondary refresh-button"
               onClick={() => void refresh()}
-              disabled={refreshing || !!activeId}
+              disabled={refreshing}
             >
               <span aria-hidden="true">↻</span>
               {refreshing ? 'Обновляем…' : 'Обновить'}
@@ -551,11 +568,28 @@ export default function App() {
           </div>
         )}
         {operation && (
-          <Result operation={operation} onDismiss={() => setOperation(null)} />
+          <Result
+            operation={operation}
+            paused={watchMode !== 'automatic' || operation.status === 'pending'}
+            onDismiss={() => setOperation(null)}
+          />
         )}
-        {activeId && !operation && (
+        {activeId && !operation && !pauseReason && (
           <div className="notice" role="status">
             Получаем результат выполняющейся операции…
+          </div>
+        )}
+        {activeId && pauseReason && (
+          <div className="notice operation-notice" role="status">
+            <p>{pauseReason}</p>
+            <button
+              type="button"
+              className="secondary"
+              disabled={checking || watchMode === 'manual'}
+              onClick={() => setWatchMode('manual')}
+            >
+              {watchMode === 'manual' ? 'Проверяем…' : 'Проверить результат'}
+            </button>
           </div>
         )}
 
